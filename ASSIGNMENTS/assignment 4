@@ -1,1 +1,198 @@
+from pathlib import Path
+import tempfile
 
+
+class RegistrationError(Exception):
+    """Raised when a registration line fails structural or field validation."""
+
+
+def is_valid_email(email: str) -> bool:
+    """Validates e-mail addresses using string methods only."""
+    email = email.strip()
+    if " " in email or email.count("@") != 1:
+        return False
+    local, domain = email.split("@")
+    if not local or not domain or "." not in domain:
+        return False
+    if domain.startswith(".") or domain.endswith("."):
+        return False
+    return True
+
+
+def parse_and_validate(raw_line: str) -> dict:
+    """
+    Parses a line formatted as:
+    register_number,name,department,email,event1;event2
+    """
+    parts = [p.strip() for p in raw_line.strip().split(",")]
+    if len(parts) != 5:
+        raise RegistrationError(f"Expected 5 fields, got {len(parts)}")
+
+    reg_no, name, dept, email, events_raw = parts
+    if not reg_no or not name or not dept:
+        raise RegistrationError("Missing register number, name, or department")
+
+    if not is_valid_email(email):
+        raise RegistrationError(f"Invalid email '{email}'")
+
+    events = [ev.strip() for ev in events_raw.split(";") if ev.strip()]
+    if not events:
+        raise RegistrationError("No valid events chosen")
+
+    return {
+        "reg_no": reg_no.upper(),
+        "name": name,
+        "dept": dept.upper(),
+        "email": email.lower(),
+        "events": events,
+    }
+
+
+def load_department_files(file_paths: list) -> tuple:
+    """
+    Reads all department files safely without stopping on missing files,
+    damaged lines, invalid emails, or duplicate registrations.
+    """
+    seen_reg_nos = set()
+    clean_records = []
+    error_logs = []
+
+    for path in file_paths:
+        file_path = Path(path)
+        try:
+            with open(file_path, mode="r", encoding="utf-8") as f:
+                for line_num, raw_line in enumerate(f, start=1):
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        record = parse_and_validate(raw_line)
+                    except RegistrationError as err:
+                        error_logs.append(
+                            f"{file_path.name}:Line {line_num}: {err} -> {raw_line.strip()}"
+                        )
+                        continue
+
+                    if record["reg_no"] in seen_reg_nos:
+                        error_logs.append(
+                            f"{file_path.name}:Line {line_num}: Duplicate registration '{record['reg_no']}' skipped"
+                        )
+                        continue
+
+                    seen_reg_nos.add(record["reg_no"])
+                    clean_records.append(record)
+
+        except (FileNotFoundError, PermissionError, UnicodeDecodeError, OSError) as err:
+            error_logs.append(f"{file_path.name}: File error ({type(err).__name__}: {err})")
+
+    return clean_records, error_logs
+
+
+def write_all_outputs(clean_records: list, error_logs: list, output_dir: Path) -> dict:
+    """Writes master list, event-wise files, summary report, and error log."""
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    # 1. Clean Master List
+    master_file = out / "master_registrations.csv"
+    with open(master_file, mode="w", encoding="utf-8") as f:
+        f.write("RegisterNumber,Name,Department,Email,Events\n")
+        for rec in sorted(clean_records, key=lambda r: r["reg_no"]):
+            events_str = ";".join(rec["events"])
+            f.write(f"{rec['reg_no']},{rec['name']},{rec['dept']},{rec['email']},{events_str}\n")
+
+    # 2. Event-wise Participant Lists
+    event_groups = {}
+    dept_counts = {}
+    for rec in clean_records:
+        dept_counts[rec["dept"]] = dept_counts.get(rec["dept"], 0) + 1
+        for event in rec["events"]:
+            event_groups.setdefault(event, []).append(rec)
+
+    events_dir = out / "events"
+    events_dir.mkdir(exist_ok=True)
+    for event_name, participants in sorted(event_groups.items()):
+        safe_name = event_name.lower().replace(" ", "_") + ".csv"
+        with open(events_dir / safe_name, mode="w", encoding="utf-8") as f:
+            f.write("RegisterNumber,Name,Department,Email\n")
+            for p in sorted(participants, key=lambda r: r["reg_no"]):
+                f.write(f"{p['reg_no']},{p['name']},{p['dept']},{p['email']}\n")
+
+    # 3. Summary Report
+    summary_file = out / "summary_report.txt"
+    with open(summary_file, mode="w", encoding="utf-8") as f:
+        f.write("=== COLLEGE FEST REGISTRATION SUMMARY ===\n")
+        f.write(f"Total Unique Valid Participants: {len(clean_records)}\n")
+        f.write(f"Total Rejected/Error Entries:    {len(error_logs)}\n\n")
+        f.write("Department-wise Participation:\n")
+        for dept, count in sorted(dept_counts.items()):
+            f.write(f"  - {dept}: {count}\n")
+        f.write("\nEvent-wise Participation:\n")
+        for event_name, participants in sorted(event_groups.items()):
+            f.write(f"  - {event_name}: {len(participants)}\n")
+
+    # 4. Error Log
+    error_file = out / "error_log.txt"
+    with open(error_file, mode="w", encoding="utf-8") as f:
+        if error_logs:
+            f.write("\n".join(error_logs) + "\n")
+        else:
+            f.write("No errors recorded.\n")
+
+    return {
+        "master": master_file,
+        "events_dir": events_dir,
+        "summary": summary_file,
+        "errors": error_file,
+    }
+
+
+def main():
+    # Demonstration with 5 departments (including duplicate, bad email, damaged line, missing file)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        in_dir = tmp / "dept_inputs"
+        in_dir.mkdir()
+
+        (in_dir / "cse.txt").write_text(
+            "192311001,Arun Kumar,CSE,arun@simats.edu.in,Hackathon;CodeGolf\n"
+            "192311002,Divya S,CSE,divya.simats.edu.in,Dance\n",          # Invalid email
+            encoding="utf-8",
+        )
+        (in_dir / "ece.txt").write_text(
+            "192311003,Karthik R,ECE,karthik@simats.edu.in,Robotics;Quiz\n"
+            "192311001,Arun Kumar,CSE,arun@simats.edu.in,Music\n",        # Duplicate registration
+            encoding="utf-8",
+        )
+        (in_dir / "it.txt").write_text(
+            "192311004,Meena P,IT,meena@simats.edu.in,Hackathon;Quiz\n"
+            "192311005,Damaged Line Only Three Fields,IT\n",               # Damaged line
+            encoding="utf-8",
+        )
+        (in_dir / "eee.txt").write_text(
+            "192311006,Rahul V,EEE,rahul@simats.edu.in,Robotics;Dance\n",
+            encoding="utf-8",
+        )
+
+        dept_files = [
+            in_dir / "cse.txt",
+            in_dir / "ece.txt",
+            in_dir / "it.txt",
+            in_dir / "eee.txt",
+            in_dir / "mech.txt",  # Missing department file
+        ]
+
+        out_dir = tmp / "fest_outputs"
+        records, errors = load_department_files(dept_files)
+        outputs = write_all_outputs(records, errors, out_dir)
+
+        print(outputs["summary"].read_text(encoding="utf-8"))
+        print("=== MASTER LIST ===")
+        print(outputs["master"].read_text(encoding="utf-8"))
+        print("=== EVENT FILE: hackathon.csv ===")
+        print((outputs["events_dir"] / "hackathon.csv").read_text(encoding="utf-8"))
+        print("=== ERROR LOG ===")
+        print(outputs["errors"].read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    main()
